@@ -1377,6 +1377,56 @@
     0% { transform: translate(-50%, -50%) scale(0.5); opacity: 0; }
     100% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
   }
+
+  /* ---- Active Reading (Sherlock Mode): predict → reveal → close the gap ---- */
+  .ar-sentence {
+    background: var(--bg-card);
+    border: 1.5px solid var(--line);
+    border-radius: var(--r-md);
+    padding: 14px 16px;
+    margin-bottom: 12px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color .18s;
+  }
+  .ar-sentence.revealed { border-color: var(--success); }
+  .ar-en {
+    font-family: var(--serif);
+    font-size: 18px;
+    line-height: 1.6;
+    color: var(--ink);
+  }
+  .ar-reveal-btn {
+    margin-top: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--accent-soft);
+    color: var(--accent-dark);
+    border: 1.5px dashed var(--accent);
+    border-radius: var(--r-sm);
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 700;
+    font-family: var(--sans);
+    cursor: pointer;
+  }
+  .ar-ko {
+    margin-top: 10px;
+    padding: 10px 12px;
+    background: var(--success-soft);
+    border-radius: var(--r-sm);
+    font-size: 15px;
+    line-height: 1.6;
+    color: var(--ink);
+    animation: popIn .25s cubic-bezier(0.34,1.56,0.64,1);
+  }
+  .ar-ko .ar-ko-label { font-size: 11px; font-weight: 700; color: var(--success); letter-spacing: .05em; text-transform: uppercase; display:block; margin-bottom:3px; }
+  .ar-coach-fb {
+    margin-top: 10px; padding: 12px 14px;
+    background: var(--gold-soft); border-radius: var(--r-sm);
+    font-size: 14px; line-height: 1.65; color: var(--ink); white-space: pre-wrap;
+    animation: popIn .25s cubic-bezier(0.34,1.56,0.64,1);
+  }
 </style>
 </head>
 <body>
@@ -1914,6 +1964,7 @@ function render() {
     case 'lesson-result': return renderLessonResult();
     case 'reading': return renderReading();
     case 'reading-view': return renderReadingView();
+    case 'active-reading': return renderActiveReading();
     case 'chat': return renderChat();
     case 'library': return renderLibrary();
     case 'profile': return renderProfile();
@@ -3397,6 +3448,10 @@ function renderReadingView() {
       </button>
     </div>
 
+    <button onclick="startActiveReading()" class="btn" style="width:100%; margin-bottom:16px; background:linear-gradient(135deg, var(--accent) 0%, var(--gold) 100%); box-shadow:var(--shadow-btn)">
+      🕵️ 능동 읽기 (셜록 모드) — 뜻을 먼저 추측하기
+    </button>
+
     <div class="reading-article">
       <h3>${escapeHtml(art.title)}</h3>
       ${art.summary ? `<p style="font-style:italic; color:var(--ink-soft); padding:10px 14px; background:var(--bg-muted); border-radius:10px; font-size:14px; margin-bottom:14px">📝 ${escapeHtml(art.summary)}</p>` : ''}
@@ -3416,6 +3471,173 @@ function renderReadingView() {
   updateStreak();
   saveState();
   renderTopbar();
+}
+
+/* ---------- ACTIVE READING (Sherlock Mode) ----------
+   The learning routine as a screen: the brain is a prediction machine, so we
+   hide each sentence's meaning and let the learner GUESS from context (like
+   Sherlock) before revealing it. The gap between guess and answer is where the
+   mental model updates. Then teach-back + compose turn passive reading into
+   active use. Perfectionism is discouraged — a brave wrong guess is the win. */
+
+function _arTodayKey() { return new Date().toISOString().slice(0, 10); }
+function _arGapsToday() {
+  const d = state.activeReading;
+  return (d && d.date === _arTodayKey()) ? (d.gaps || 0) : 0;
+}
+function _arBumpGap() {
+  const today = _arTodayKey();
+  if (!state.activeReading || state.activeReading.date !== today) state.activeReading = { date: today, gaps: 0 };
+  state.activeReading.gaps++;
+  state.stats.xp += 2; // the "gap" moment is active learning
+  saveState();
+  renderTopbar();
+  const el = document.getElementById('ar-gap-count');
+  if (el) el.textContent = _arGapsToday();
+}
+
+function startActiveReading() {
+  if (!currentReadingArticle) { nav('reading'); return; }
+  activeScreen = 'active-reading';
+  render();
+}
+
+/* Split a passage into sentences and translate each — ONE AI call, cached on
+   the article. Falls back to a naive split (meaning hidden, dict-only) if AI
+   is unavailable. */
+async function prepareActiveReading(art) {
+  if (art.arSentences && art.arSentences.length) return art.arSentences;
+  const plain = (art.content || '').replace(/\n\n+/g, ' ').trim();
+  if (hasAi()) {
+    try {
+      const data = await aiMessagesCall({
+        model: FAST_MODEL,
+        max_tokens: 1200,
+        system: `You help a Korean learner read English actively. Split the passage into individual sentences and translate each into natural Korean. Reply ONLY in JSON (no markdown): {"sentences":[{"en":"the English sentence","ko":"자연스러운 한국어 뜻"}]}`,
+        messages: [{ role: 'user', content: `Passage:\n${plain}` }]
+      });
+      const parsed = parseAiJson(data);
+      const list = Array.isArray(parsed.sentences) ? parsed.sentences.filter(s => s && s.en) : [];
+      if (list.length) {
+        art.arSentences = list;
+        // Persist onto the saved copy in history so it's cached next time.
+        const hist = state.readingHistory || [];
+        const match = hist.find(h => h.savedAt === art.savedAt);
+        if (match) match.arSentences = list;
+        saveState();
+        return list;
+      }
+    } catch (e) { /* fall through to naive split */ }
+  }
+  // Fallback: split locally; meaning must be checked via the dictionary (word tap).
+  const sents = plain.match(/[^.!?]+[.!?]*/g) || [plain];
+  art.arSentences = sents.map(s => ({ en: s.trim(), ko: '' })).filter(s => s.en);
+  return art.arSentences;
+}
+
+async function renderActiveReading() {
+  const art = currentReadingArticle;
+  if (!art) { nav('reading'); return; }
+  const main = document.getElementById('main');
+
+  main.innerHTML = `
+    <div style="display:flex; align-items:center; gap:14px; margin-bottom:16px">
+      <button class="close-btn" onclick="nav('reading-view')">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+      </button>
+      <div style="flex:1"><strong>🕵️ 능동 읽기</strong> <span style="font-size:12px; color:var(--ink-muted)">· ${escapeHtml(art.level || '')}</span></div>
+      <div style="font-size:12px; color:var(--ink-soft); font-weight:700">오늘 확인 <span id="ar-gap-count" style="color:var(--accent)">${_arGapsToday()}</span></div>
+    </div>
+    <div class="card" style="background:var(--blue-soft); border-color:var(--blue); margin-bottom:16px">
+      <p style="font-size:13.5px; line-height:1.6; color:var(--ink)">🧠 우리 뇌는 <b>예측 기계</b>예요. 각 문장을 읽고 <b>먼저 뜻을 추측</b>한 다음(셜록 홈즈처럼), <b>“뜻 확인”</b>을 눌러 정답과 맞춰보세요. 맞고 틀리는 그 <b>간극</b>에서 진짜로 배웁니다. 모르는 단어는 탭하면 사전이 열려요 — 하지만 <b>추측이 먼저!</b></p>
+    </div>
+    <div id="ar-body" style="text-align:center; padding:40px 0"><div class="dots"><span></span><span></span><span></span></div><p style="color:var(--ink-soft); margin-top:12px">문장을 준비하고 있어요…</p></div>
+  `;
+
+  let sentences;
+  try { sentences = await prepareActiveReading(art); }
+  catch (e) { sentences = null; }
+  if (activeScreen !== 'active-reading') return; // user navigated away
+  const body = document.getElementById('ar-body');
+  if (!body) return;
+  if (!sentences || !sentences.length) {
+    body.innerHTML = `<div class="card"><p style="color:var(--danger)">문장을 준비하지 못했어요.</p><button class="btn btn-ghost" style="margin-top:12px" onclick="nav('reading-view')">일반 읽기로</button></div>`;
+    return;
+  }
+
+  const noKo = sentences.every(s => !s.ko);
+  body.style.textAlign = 'left'; body.style.padding = '0';
+  body.innerHTML = `
+    ${sentences.map((s, i) => `
+      <div class="ar-sentence" id="ar-s-${i}">
+        <div class="ar-en">${makeTappableText(s.en)}</div>
+        ${s.ko
+          ? `<button class="ar-reveal-btn" onclick="arReveal(${i})" id="ar-btn-${i}">🤔 뜻 확인</button>
+             <div class="ar-ko" id="ar-ko-${i}" hidden><span class="ar-ko-label">뜻</span>${escapeHtml(s.ko)}</div>`
+          : `<div style="margin-top:8px; font-size:12px; color:var(--ink-muted)">💡 단어를 탭해 사전으로 뜻을 확인하세요 (AI 문장 뜻은 로그인 시 제공)</div>`}
+      </div>
+    `).join('')}
+
+    ${noKo ? '' : `
+    <div class="card" style="margin-top:20px; border-color:var(--purple); background:var(--purple-soft)">
+      <h3 style="margin-bottom:4px">🧩 마무리 연습</h3>
+      <p style="font-size:13px; color:var(--ink-soft); margin-bottom:14px">배운 걸 <b>내 것으로</b> 만드는 단계. 완벽하지 않아도 돼요 — 시원하게 틀리는 게 실력입니다.</p>
+
+      <label style="font-size:13px; font-weight:700; display:block; margin-bottom:6px">🗣️ 내 말로 요약 (teach-back)</label>
+      <textarea id="ar-explain" rows="2" placeholder="이 글이 무슨 내용인지 내 말로 설명해보세요…" style="width:100%; padding:10px 12px; border:1.5px solid var(--line); border-radius:10px; font-family:var(--sans); font-size:14px; resize:vertical"></textarea>
+      <button class="btn btn-ghost" style="margin-top:8px; width:100%" onclick="arCoach('explain')">확인 받기 (+15 XP)</button>
+      <div id="ar-fb-explain"></div>
+
+      <label style="font-size:13px; font-weight:700; display:block; margin:16px 0 6px">✍️ 이 글의 표현으로 문장 만들기</label>
+      <textarea id="ar-compose" rows="2" placeholder="글에 나온 표현을 활용해 나만의 문장을 만들어보세요…" style="width:100%; padding:10px 12px; border:1.5px solid var(--line); border-radius:10px; font-family:var(--sans); font-size:14px; resize:vertical"></textarea>
+      <button class="btn btn-ghost" style="margin-top:8px; width:100%" onclick="arCoach('compose')">확인 받기 (+15 XP)</button>
+      <div id="ar-fb-compose"></div>
+    </div>`}
+  `;
+}
+
+function arReveal(i) {
+  const btn = document.getElementById('ar-btn-' + i);
+  const ko = document.getElementById('ar-ko-' + i);
+  const card = document.getElementById('ar-s-' + i);
+  if (!ko || ko.dataset.done) return;
+  ko.dataset.done = '1';
+  ko.hidden = false;
+  if (btn) btn.remove();
+  if (card) card.classList.add('revealed');
+  _arBumpGap();
+}
+
+async function arCoach(mode) {
+  const art = currentReadingArticle;
+  const input = document.getElementById(mode === 'compose' ? 'ar-compose' : 'ar-explain');
+  const slot = document.getElementById(mode === 'compose' ? 'ar-fb-compose' : 'ar-fb-explain');
+  if (!input || !slot) return;
+  const val = input.value.trim();
+  if (!val) { toast('먼저 입력해주세요'); return; }
+  if (!hasAi()) { slot.innerHTML = `<div class="ar-coach-fb">AI 코치는 로그인 후 사용 가능해요.</div>`; return; }
+  slot.innerHTML = `<div style="padding:10px; text-align:center"><div class="dots"><span></span><span></span><span></span></div></div>`;
+  const passage = (art.content || '').replace(/\n\n+/g, ' ').trim().slice(0, 1500);
+  const task = mode === 'compose'
+    ? `The learner wrote their OWN sentence reusing vocabulary/structure from the passage. Warmly: (1) say what works, (2) fix at most ONE thing with the corrected version, (3) offer one more natural option. Reward the attempt over correctness.`
+    : `The learner explained, in their own words, what the passage means (teach-back). (1) Say what they got right, (2) name the ONE gap they missed so their understanding updates, (3) give the key word/expression to remember.`;
+  try {
+    const data = await aiMessagesCall({
+      model: FAST_MODEL,
+      max_tokens: 400,
+      system: `You are a warm English-learning coach who believes people learn by guessing, being wrong, and closing the gap — never by demanding perfection. Write ALL feedback in Korean, 3-4 short lines, no headings. ${task}`,
+      messages: [{ role: 'user', content: `Passage:\n${passage}\n\nWhat the learner wrote:\n${val}` }]
+    });
+    const fb = extractAiText(data).trim() || '피드백을 받지 못했어요.';
+    slot.innerHTML = `<div class="ar-coach-fb">${escapeHtml(fb)}</div>`;
+    if (!input.dataset.awarded) {
+      input.dataset.awarded = '1';
+      state.stats.xp += 15;
+      updateStreak(); saveState(); renderTopbar();
+    }
+  } catch (e) {
+    slot.innerHTML = `<div class="ar-coach-fb">코치 연결에 실패했어요. 잠시 후 다시 시도해주세요.</div>`;
+  }
 }
 
 function readAloudArticle() {
